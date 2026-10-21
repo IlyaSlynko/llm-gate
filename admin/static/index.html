@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-gate · admin</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">llm-gate <span>admin</span></div>
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button role="tab" data-tab="devs" aria-selected="true">Developers</button>
+    <button role="tab" data-tab="requests" aria-selected="false">Requests</button>
+    <button role="tab" data-tab="blocks" aria-selected="false">Blocks</button>
+    <button role="tab" data-tab="audit" aria-selected="false">Audit log</button>
+    <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+  </nav>
+  <div class="me"><span id="me"></span><a href="/auth/logout">Sign out</a></div>
+</header>
+
+<main>
+  <section class="strip" id="strip" aria-label="Status"></section>
+
+  <section data-panel="devs">
+    <div class="bar">
+      <button class="primary" id="btn-add">Add developer</button>
+      <button id="btn-usage">Refresh spend</button>
+      <button id="btn-sync">Sync dev machines</button>
+      <input id="dev-filter" type="search" placeholder="Filter by name, IAM user or email" aria-label="Filter">
+    </div>
+    <div class="tbl"><table id="devs">
+      <thead><tr><th>Developer</th><th>Access</th><th>Providers</th><th>Spend today</th><th>Limits</th><th>Token</th><th>Status</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="devs-empty" hidden>No developers yet.</p>
+  </section>
+
+  <section data-panel="requests" hidden>
+    <div class="bar">
+      <label>Developer <select id="rq-dev"><option value="">all</option></select></label>
+      <label>Period <select id="rq-min"><option value="15">15 min</option><option value="60" selected>1 hour</option><option value="360">6 hours</option><option value="1440">24 hours</option></select></label>
+      <label class="check"><input type="checkbox" id="rq-denied"> denied only</label>
+      <label class="check"><input type="checkbox" id="rq-auto"> refresh every 15 s</label>
+      <button id="rq-reload">Refresh</button>
+    </div>
+    <div class="tbl"><table id="requests">
+      <thead><tr><th>Time</th><th>Developer</th><th>Provider</th><th>Request</th><th>Model</th><th>Status</th><th>ms</th><th>Bytes</th><th>From</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="requests-empty" hidden>No requests in the selected period.</p>
+    <h2>Gate warnings</h2>
+    <div class="tbl"><table id="events">
+      <thead><tr><th>Time</th><th>Level</th><th>Message</th><th>Details</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="events-empty" hidden>No warnings.</p>
+  </section>
+
+  <section data-panel="blocks" hidden>
+    <div class="tbl"><table id="blocks">
+      <thead><tr><th>Who</th><th>Reason</th><th>Until</th><th>Set by</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="blocks-empty" hidden>No active blocks. Block a developer from their row on the Developers tab.</p>
+  </section>
+
+  <section data-panel="audit" hidden>
+    <div class="tbl"><table id="audit">
+      <thead><tr><th>Time</th><th>Who</th><th>Event</th><th>Arguments</th><th>Result</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="empty" id="audit-empty" hidden>No events in the last 14 days.</p>
+  </section>
+
+  <section data-panel="settings" hidden>
+    <div class="cards">
+      <form class="card" id="form-limit">
+        <h2>OpenAI project daily limit</h2>
+        <p class="muted">Going over it blocks OpenAI for every developer until 00:00 UTC.</p>
+        <label>USD <input name="usd" type="number" min="1" step="1" required></label>
+        <button class="primary">Save</button>
+      </form>
+      <form class="card" id="form-orb">
+        <h2>OpenRouter budget</h2>
+        <p class="muted">Native OpenRouter budget of the gate's workspace, shared by all developers. Over budget, OpenRouter rejects requests until the period resets. Limits must grow: day &lt; week &lt; month &lt; lifetime.</p>
+        <ul class="kv" id="orb-current"></ul>
+        <label>Period <select name="interval">
+          <option value="daily">day</option>
+          <option value="weekly">week</option>
+          <option value="monthly">month</option>
+          <option value="lifetime">lifetime</option>
+        </select></label>
+        <label>USD <input name="usd" type="number" min="1" step="1" required></label>
+        <button class="primary">Save</button>
+      </form>
+      <div class="card">
+        <h2>Key cleanup</h2>
+        <p class="muted">Deletes gate keys at the providers that no developer holds. The Lambda also does this once a day.</p>
+        <button id="btn-reconcile">Run now</button>
+      </div>
+      <div class="card">
+        <h2>Credentials</h2>
+        <p class="muted">Provider admin keys, the hcloud token and the NetBird setup key are entered only with <code>gatectl</code>. The dashboard never sees them.</p>
+        <ul class="kv" id="creds"></ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg-dev">
+  <form method="dialog" id="form-dev">
+    <h2 id="dev-title">New developer</h2>
+    <label>Gate name <input name="dev" required pattern="[a-z0-9][a-z0-9\-]{0,31}" placeholder="alice"></label>
+    <label>IAM user <input name="iam_user" required placeholder="alice"></label>
+    <label>Email (llm-gate-agent finds the token by it) <input name="email" type="email" placeholder="alice@example.com"></label>
+    <fieldset><legend>hcloud dev machines</legend><div id="dev-machines" class="checks"></div></fieldset>
+    <label>NetBird device group <input name="netbird_group" placeholder="dev-alice" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"></label>
+    <label>Extra NetBird addresses <input name="peers" placeholder="100.64.0.2, 100.64.0.3"></label>
+    <fieldset><legend>Providers and $ per day</legend><div id="dev-providers" class="prov"></div></fieldset>
+    <div class="row">
+      <label>RPM <input name="rpm" type="number" min="1" value="60"></label>
+      <label>Concurrency <input name="concurrency" type="number" min="1" value="4"></label>
+    </div>
+    <label class="check" id="dev-disabled-wrap"><input type="checkbox" name="disabled"> disabled</label>
+    <p class="err" id="dev-err" role="alert"></p>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="ok">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-block">
+  <form method="dialog" id="form-block">
+    <h2>Block <span id="block-dev"></span></h2>
+    <label>What <select name="provider"><option value="">all providers</option></select></label>
+    <label>Reason <input name="reason" required maxlength="200"></label>
+    <label>For how many hours <input name="hours" type="number" min="0.1" step="0.1" placeholder="empty = indefinitely"></label>
+    <p class="err" id="block-err" role="alert"></p>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button class="danger" value="ok">Block</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-confirm">
+  <form method="dialog" id="form-confirm">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div id="confirm-extra"></div>
+    <p class="err" id="confirm-err" role="alert"></p>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button class="danger" value="ok" id="confirm-ok">Confirm</button></div>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

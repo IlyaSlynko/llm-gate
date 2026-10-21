@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Operator CLI for llm-gate. Runs on the operator's machine with AWS credentials for the gate's account."""
+
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+
+import boto3
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "ops"))
+from llmgate import PREFIX, PROVIDERS, FUNCTION, Ops, OpsError, check_dev  # noqa: E402
+
+GATE_URL = os.environ.get("LLM_GATE_URL", "$LLM_GATE_URL")
+
+
+def die(msg):
+    print(f"gatectl: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def show(obj):
+    print(json.dumps(obj, indent=1, default=str))
+
+
+def wait_issued(o, names, timeout=180):
+    """Wait until every secret finished its first rotation (the rotator issued the token/key)."""
+    end = time.time() + timeout
+    left = list(names)
+    while left and time.time() < end:
+        left = [n for n in left if not o.describe(n).get("issued")]
+        if left:
+            time.sleep(5)
+    if left:
+        die(f"not issued after {timeout}s: {', '.join(left)}; see CloudWatch logs of {FUNCTION}")
+    print(f"issued: {', '.join(names)}")
+
+
+def wait_rotation(o, name, old_version, timeout=180):
+    end = time.time() + timeout
+    while time.time() < end:
+        if o.describe(name).get("current") not in (None, old_version):
+            return
+        time.sleep(5)
+    die(f"timed out waiting for rotation of {PREFIX}/{name}")
+
+
+def dev_howto(dev):
+    return (f"{dev} fetches the token with own AWS credentials (rotates every 7 days, the old one works 24h more):\n"
+            f"  aws secretsmanager get-secret-value --secret-id {PREFIX}/tokens/{dev} --query SecretString --output text\n"
+            f"  or: eval \"$(client/llm-gate-env {dev})\"   # exports OPENAI_*/OPENROUTER_* for {GATE_URL}")
+
+
+def cmd_init_provider(o, a):
+    if a.provider == "openai":
+        project = input("OpenAI dev project id (proj_...): ").strip()
+        if not project.startswith("proj_"):
+            die("project id must start with proj_")
+        key = getpass.getpass("OpenAI admin key (hidden): ").strip()
+        if not key.startswith("sk-admin-"):
+            die("admin key must start with sk-admin-")
+        doc = {"admin_key": key, "project_id": project}
+    else:
+        key = getpass.getpass("OpenRouter management key (hidden): ").strip()
+        if not key.startswith("sk-or-"):
+            die("OpenRouter keys start with sk-or-")
+        # The management key is organization-wide; the gate manages keys only inside this workspace.
+        ws = input("OpenRouter workspace id of the gate (not the default workspace): ").strip()
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ws):
+            die("workspace id is a UUID from the OpenRouter workspace settings")
+        doc = {"management_key": key, "workspace_id": ws}
+    o.sm.put_secret_value(SecretId=f"{PREFIX}/admin/{a.provider}", SecretString=json.dumps(doc))
+    print(f"stored {PREFIX}/admin/{a.provider}")
+    if a.provider == "openrouter":
+        show(o.invoke({"action": "check_credentials"}))
+    for name, default in (("clients", {"devs": {}}), ("blocks", {"blocked": {}})):
+        try:
+            o.get(name)
+        except o.sm.exceptions.ResourceNotFoundException:
+            o.save(name, default)
+            print(f"initialized {PREFIX}/{name}")
+
+
+def cmd_init_hcloud(o, a):
+    tok = sys.stdin.readline().strip() if a.stdin else getpass.getpass("Hetzner Cloud API token (hidden): ").strip()
+    if len(tok) < 32 or not tok.isalnum():
+        die("unexpected Hetzner Cloud token format")
+    o.sm.put_secret_value(SecretId=f"{PREFIX}/hcloud", SecretString=json.dumps({"token": tok}))
+    print(f"stored {PREFIX}/hcloud")
+    show(o.sync())
+
+
+def cmd_netbird_setup_key(o, a):
+    key = getpass.getpass("NetBird setup key for llm-gate (hidden): ").strip()
+    if not key:
+        die("empty key")
+    o.sm.put_secret_value(SecretId=f"{PREFIX}/netbird-setup-key", SecretString=key)
+    print(f"stored {PREFIX}/netbird-setup-key")
+
+
+def cmd_add(o, a):
+    providers = [p.strip() for p in a.providers.split(",") if p.strip()]
+    r = o.add_dev(a.dev, a.iam_user, hcloud=a.hcloud, peers=a.peers, providers=providers, daily_usd=a.daily_usd,
+                  rpm=a.rpm, concurrency=a.concurrency, netbird_group=a.netbird_group, email=a.email)
+    wait_issued(o, [f"tokens/{a.dev}"] + [f"keys/{p}/{a.dev}" for p in providers])
+    if r["sync"]:
+        print(f"dev machines: bound {r['sync']['bound']}, missing {r['sync']['missing']}")
+    print(dev_howto(a.dev))
+
+
+def cmd_grant(o, a):
+    o.grant(a.dev, a.provider, a.daily_usd)
+    wait_issued(o, [f"keys/{a.provider}/{a.dev}"])
+
+
+def cmd_revoke_provider(o, a):
+    show(o.revoke_provider(a.dev, a.provider))
+
+
+def cmd_remove(o, a):
+    show(o.remove_dev(a.dev))
+    print("also remove the developer from NetBird groups")
+
+
+def cmd_rotate(o, a):
+    r = o.rotate_key(a.dev, a.provider)
+    wait_rotation(o, f"keys/{a.provider}/{a.dev}", r["previous_version"])
+    print(f"{a.dev}: new {a.provider} key is current")
+    if a.revoke_old:
+        print("waiting 90s for the gate to load the new key...")
+        time.sleep(90)
+        show(o.revoke_previous(a.dev, a.provider))
+
+
+def cmd_reissue(o, a):
+    r = o.reissue_token(a.dev, a.grace_hours)
+    print(f"{a.dev}: new gate token; the old one is valid until {r['prev_valid_until']} "
+          f"(plus up to 1 min until the gate refreshes)")
+    print(dev_howto(a.dev))
+
+
+def cmd_set(o, a):
+    disabled = True if a.disable else False if a.enable else None
+    show(o.set_dev(a.dev, peers=a.peers, hcloud=a.hcloud, iam_user=a.iam_user, rpm=a.rpm,
+                   concurrency=a.concurrency, provider=a.provider, daily_usd=a.daily_usd, disabled=disabled,
+                   netbird_group=a.netbird_group, email=a.email))
+
+
+def cmd_project_limit(o, a):
+    show(o.project_limit(a.usd))
+
+
+def cmd_openrouter_budget(o, a):
+    show(o.openrouter_budget(a.interval, a.usd))
+
+
+def cmd_block(o, a):
+    show(o.block(a.dev, a.provider, a.reason, a.hours, by=os.environ.get("USER")))
+
+
+def cmd_unblock(o, a):
+    show(o.unblock(a.dev, a.provider))
+
+
+def age(desc):
+    if not desc.get("exists"):
+        return "missing"
+    if desc.get("pending") and not desc.get("issued"):
+        return "issuing"
+    t = desc.get("last_rotated")
+    return f"{(dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(t)).days}d" if t else "not issued"
+
+
+def cmd_list(o, a):
+    ov = o.overview()
+    print(f"providers configured: {ov['providers']}  hcloud: {ov['hcloud_configured']}  "
+          f"openai_project_daily_usd={ov['openai_project_daily_usd'] or 'default 50'}")
+    for d in ov["devs"]:
+        st = (["disabled"] if d["disabled"] else []) + [f"BLOCKED {k}: {v['reason']}" for k, v in d["blocks"].items()]
+        print(f"{d['dev']}: iam={d['iam_user']} email={d.get('email') or '-'} token={age(d['token'])} rpm={d['rpm']} conc={d['concurrency']} "
+              f"status={'; '.join(st) or 'ok'}")
+        machines = ", ".join(f"{m['name']}={m['ipv4'] or 'NOT FOUND'}" for m in d["machines"])
+        nbg = f"{d['netbird_group']} ({d['netbird_devices']} devices)" if d.get("netbird_group") else "-"
+        print(f"  machines: {machines or '-'}   netbird group: {nbg}   static peers: {', '.join(d['peers']) or '-'}")
+        parts = [f"{p}(${c['daily_usd']}, key {age(c['key'])})" for p, c in d["providers"].items()]
+        print(f"  providers: {' '.join(parts) or '-'}")
+
+
+def cmd_usage(o, a):
+    show(o.usage())
+
+
+def cmd_reconcile(o, a):
+    show(o.reconcile())
+
+
+def cmd_sync(o, a):
+    show(o.sync())
+
+
+def cmd_peers(o, a):
+    api, pat = os.environ.get("NB_API"), os.environ.get("NB_PAT")
+    if not api or not pat:
+        die("set NB_API and NB_PAT")
+
+    def nb(p):
+        req = urllib.request.Request(api.rstrip("/") + p, headers={"Authorization": f"Token {pat}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    users = [u for u in nb("/users") if (u.get("email") or "").lower() == a.email.lower()]
+    if not users:
+        die(f"no NetBird user {a.email}")
+    peers = [p for p in nb("/peers") if p.get("user_id") == users[0]["id"]]
+    for p in peers:
+        print(f"{p['ip']:16} {p.get('name')} connected={p.get('connected')}")
+    print(",".join(p["ip"] for p in peers))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="gatectl", description=__doc__)
+    ap.add_argument("--profile", default=os.environ.get("GATE_AWS_PROFILE", "default"))
+    ap.add_argument("--region", default=os.environ.get("GATE_AWS_REGION", "us-east-1"))
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sp.add_parser("init-provider", help="store a provider admin/management key (hidden input)")
+    p.add_argument("provider", choices=PROVIDERS)
+    p.set_defaults(f=cmd_init_provider)
+    sp.add_parser("netbird-setup-key", help="store a one-time NetBird setup key for the gate host").set_defaults(f=cmd_netbird_setup_key)
+    p = sp.add_parser("init-hcloud", help="store the Hetzner Cloud token used to resolve dev machine IPs")
+    p.add_argument("--stdin", action="store_true", help="read the token from stdin, e.g. from a password manager pipe")
+    p.set_defaults(f=cmd_init_hcloud)
+    sp.add_parser("sync", help="resolve dev machine IPs from hcloud now").set_defaults(f=cmd_sync)
+
+    p = sp.add_parser("add-dev", help="onboard a developer")
+    p.add_argument("dev")
+    p.add_argument("--iam-user", required=True, help="IAM user that may read the developer's gate token")
+    p.add_argument("--hcloud", default="", help="comma-separated hcloud server names of the developer's dev machines")
+    p.add_argument("--peers", default="", help="comma-separated NetBird IPs (static; prefer --netbird-group)")
+    p.add_argument("--netbird-group", help="NetBird group of the developer's devices, e.g. dev-alice (synced every 5 min)")
+    p.add_argument("--email", help="work email; llm-gate-agent finds the developer's token by it")
+    p.add_argument("--providers", default="openai,openrouter")
+    p.add_argument("--rpm", type=int, default=60)
+    p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument("--daily-usd", type=float, default=10.0, help="per provider")
+    p.set_defaults(f=cmd_add)
+
+    p = sp.add_parser("grant", help="give an existing developer another provider")
+    p.add_argument("dev")
+    p.add_argument("provider")
+    p.add_argument("--daily-usd", type=float, default=10.0)
+    p.set_defaults(f=cmd_grant)
+
+    p = sp.add_parser("revoke-provider", help="take a provider away and delete its keys")
+    p.add_argument("dev")
+    p.add_argument("provider")
+    p.set_defaults(f=cmd_revoke_provider)
+
+    p = sp.add_parser("remove-dev", help="offboard: delete the gate token, upstream keys and secrets")
+    p.add_argument("dev")
+    p.set_defaults(f=cmd_remove)
+
+    p = sp.add_parser("rotate", help="rotate a developer's upstream key now")
+    p.add_argument("dev")
+    p.add_argument("--provider", required=True)
+    p.add_argument("--revoke-old", action="store_true", help="incident: delete the replaced key after 90s")
+    p.set_defaults(f=cmd_rotate)
+
+    p = sp.add_parser("reissue-token", help="replace the gate token now (incident: default no grace)")
+    p.add_argument("dev")
+    p.add_argument("--grace-hours", type=float, default=0.0)
+    p.set_defaults(f=cmd_reissue)
+
+    p = sp.add_parser("set", help="change bindings/limits, disable/enable")
+    p.add_argument("dev")
+    p.add_argument("--peers")
+    p.add_argument("--hcloud")
+    p.add_argument("--netbird-group", help="empty string removes the binding")
+    p.add_argument("--email", help="work email for llm-gate-agent; empty string removes it")
+    p.add_argument("--iam-user")
+    p.add_argument("--rpm", type=int)
+    p.add_argument("--concurrency", type=int)
+    p.add_argument("--provider")
+    p.add_argument("--daily-usd", type=float)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--disable", action="store_true")
+    g.add_argument("--enable", action="store_true")
+    p.set_defaults(f=cmd_set)
+
+    p = sp.add_parser("project-limit", help="daily USD limit for the whole OpenAI dev project")
+    p.add_argument("usd", type=float)
+    p.set_defaults(f=cmd_project_limit)
+
+    p = sp.add_parser("openrouter-budget", help="show or set the native budget of the gate's OpenRouter workspace")
+    p.add_argument("--interval", choices=["daily", "weekly", "monthly", "lifetime"])
+    p.add_argument("--usd", type=float)
+    p.set_defaults(f=cmd_openrouter_budget)
+
+    for name, fn in (("block", cmd_block), ("unblock", cmd_unblock)):
+        p = sp.add_parser(name)
+        p.add_argument("dev")
+        p.add_argument("--provider", help="omit to (un)block the developer on every provider")
+        if name == "block":
+            p.add_argument("--reason", required=True)
+            p.add_argument("--hours", type=float, help="omit for an indefinite block")
+        p.set_defaults(f=fn)
+
+    sp.add_parser("list").set_defaults(f=cmd_list)
+    sp.add_parser("usage", help="today's spend per developer and provider (dry run)").set_defaults(f=cmd_usage)
+    sp.add_parser("reconcile", help="delete orphaned gate keys at providers").set_defaults(f=cmd_reconcile)
+
+    p = sp.add_parser("netbird-peers", help="list NetBird peer IPs of a user (needs NB_API, NB_PAT)")
+    p.add_argument("email")
+    p.set_defaults(f=cmd_peers)
+
+    a = ap.parse_args()
+    if getattr(a, "dev", None):
+        try:
+            check_dev(a.dev)
+        except OpsError as e:
+            die(str(e))
+    try:
+        a.f(Ops(boto3.Session(profile_name=a.profile, region_name=a.region)), a)
+    except OpsError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()

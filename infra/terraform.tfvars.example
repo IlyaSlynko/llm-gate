@@ -1,0 +1,7 @@
+aws_profile       = "default"
+region            = "us-east-1"
+dns_zone          = "example.com"
+gate_domain       = "llm-gate.example.com"
+admin_domain      = "admin.llm-gate.example.com"
+admin_oidc_issuer = "https://sso.example.com/realms/main"
+admin_group       = "llm-gate-admins"

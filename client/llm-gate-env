@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fetch your llm-gate token with your own AWS credentials and point OpenAI/OpenRouter SDKs at the gate.
+#   eval "$(llm-gate-env <dev>)"          export into the current shell
+#   llm-gate-env <dev> -- python app.py   run one command with the variables set
+# The token rotates every 7 days; the previous one keeps working for 24 hours, so re-run after that.
+set -euo pipefail
+dev=${1:-${LLM_GATE_DEV:-}}
+[ -n "$dev" ] || { echo "usage: llm-gate-env <dev> [-- command...]" >&2; exit 2; }
+shift || true
+url=${LLM_GATE_URL:?set LLM_GATE_URL to your gate, e.g. https://llm-gate.example.com}
+token=$(aws secretsmanager get-secret-value --region "${LLM_GATE_REGION:-us-east-1}" --secret-id "llm-gate/tokens/$dev" \
+  --query SecretString --output text | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+case $token in lgt_"$dev"_*) ;; *) echo "llm-gate-env: unexpected token format" >&2; exit 1 ;; esac
+vars=(
+  "OPENAI_BASE_URL=$url/openai/v1"
+  "OPENAI_API_KEY=$token"
+  "OPENROUTER_BASE_URL=$url/openrouter/api/v1"
+  "OPENROUTER_API_KEY=$token"
+)
+if [ "${1:-}" = "--" ]; then
+  shift
+  for v in "${vars[@]}"; do export "${v?}"; done
+  exec "$@"
+fi
+for v in "${vars[@]}"; do printf 'export %q\n' "$v"; done

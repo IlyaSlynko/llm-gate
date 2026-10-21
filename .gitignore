@@ -1,0 +1,13 @@
+infra/.terraform/
+infra/.build/
+infra/*.tfstate*
+infra/.terraform.lock.hcl.bak
+infra/terraform.tfvars
+dist/
+__pycache__/
+*.token
+*.tfplan
+tfplan
+.playwright-mcp/
+gate/gate
+agent/llm-gate-agent

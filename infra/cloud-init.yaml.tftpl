@@ -1,0 +1,110 @@
+#cloud-config
+package_update: true
+packages:
+  - nftables
+  - curl
+  - certbot
+  - python3-certbot-dns-route53
+
+write_files:
+  - path: /etc/gate-guard.nft
+    permissions: "0644"
+    content: |
+      table inet llm_gate_guard
+      delete table inet llm_gate_guard
+      table inet llm_gate_guard {
+        chain input {
+          type filter hook input priority -5; policy accept;
+          tcp dport 8080 iifname != "wt0" drop
+        }
+      }
+
+  - path: /usr/local/sbin/llm-gate-cert-deploy
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # certbot deploy hook: hand the certificate to the gate user; the gate reloads it without a restart.
+      set -eu
+      src=/etc/letsencrypt/live/${gate_domain}
+      dst=/etc/llm-gate/tls
+      install -d -m 0750 -o root -g llm-gate "$dst"
+      install -m 0640 -o root -g llm-gate "$src/privkey.pem" "$dst/privkey.pem.new"
+      install -m 0644 -o root -g llm-gate "$src/fullchain.pem" "$dst/fullchain.pem.new"
+      mv "$dst/privkey.pem.new" "$dst/privkey.pem"
+      mv "$dst/fullchain.pem.new" "$dst/fullchain.pem"
+
+  - path: /etc/systemd/system/gate-guard.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=llm-gate input guard (8080 only via NetBird)
+      Before=llm-gate.service
+      After=network-pre.target
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft -f /etc/gate-guard.nft
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/llm-gate.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=llm-gate (LLM egress proxy for developers)
+      After=network-online.target netbird.service gate-guard.service
+      Wants=network-online.target
+      Requires=gate-guard.service
+      ConditionPathExists=/usr/local/bin/llm-gate
+      [Service]
+      User=llm-gate
+      ExecStart=/usr/local/bin/llm-gate -iface wt0 -port 8080 -public-iface ens5 -public-port 443 -region us-east-1 -cwlogs-group /llm-gate/requests
+      Restart=always
+      RestartSec=5
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      ProtectKernelLogs=yes
+      ProtectControlGroups=yes
+      ProtectClock=yes
+      ProtectHostname=yes
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+      RestrictNamespaces=yes
+      RestrictRealtime=yes
+      RestrictSUIDSGID=yes
+      LockPersonality=yes
+      MemoryDenyWriteExecute=yes
+      SystemCallArchitectures=native
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - useradd --system --no-create-home --shell /usr/sbin/nologin llm-gate
+  - |
+    set -eu
+    V=${netbird_version}
+    T=$(mktemp -d)
+    cd "$T"
+    curl -fsSLO "https://github.com/netbirdio/netbird/releases/download/v$V/netbird_$${V}_linux_arm64.tar.gz"
+    curl -fsSLO "https://github.com/netbirdio/netbird/releases/download/v$V/netbird_$${V}_checksums.txt"
+    grep " netbird_$${V}_linux_arm64.tar.gz$" "netbird_$${V}_checksums.txt" | sha256sum -c -
+    tar -xzf "netbird_$${V}_linux_arm64.tar.gz" netbird
+    install -m 0755 netbird /usr/bin/netbird
+    netbird service install
+    netbird service start
+    cd / && rm -rf "$T"
+  - |
+    for i in 1 2 3 4 5; do
+      certbot certonly --non-interactive --agree-tos --register-unsafely-without-email --dns-route53 \
+        -d ${gate_domain} --deploy-hook /usr/local/sbin/llm-gate-cert-deploy && break
+      sleep 30
+    done
+  - systemctl daemon-reload
+  - systemctl enable --now gate-guard.service
+  - systemctl enable llm-gate.service
