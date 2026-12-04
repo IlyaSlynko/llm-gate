@@ -31,7 +31,7 @@ variable "instance_type" {
 
 variable "netbird_version" {
   type    = string
-  default = "0.80.0"
+  default = "0.84.1"
 }
 
 variable "dns_zone" {
